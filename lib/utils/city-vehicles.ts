@@ -62,6 +62,7 @@ export async function createCityCar(selection: VehicleSelection, pose: Pose, ren
     height: vehicles[selection.id].driverHeight ?? model.size.y * 0.86,
     seatedOffset: model.size.y * 0.85 - 1.25,
     width: model.size.x,
+    length: model.size.z,
     driverSide,
     seatZ: door.pivot.z + 0.54,
     updateWheels: createVehicleWheels(model.root, wheelSuffix),

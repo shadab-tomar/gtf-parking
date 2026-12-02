@@ -332,9 +332,10 @@ export async function createCityScene(host: HTMLDivElement, selection: VehicleSe
     ray.intersectObjects(ground, false, hits);
     return hits[0]?.point.y ?? -0.16;
   }
-  function blocked(x: number, z: number, y = 0) {
-    return !insideCity(x, z) || solids.some((box) => x > box.min.x && x < box.max.x
-      && z > box.min.z && z < box.max.z && y < box.max.y);
+  function blocked(x: number, z: number, y = 0, radius = 0) {
+    return !insideCity(x, z)
+      || solids.some((box) => x + radius > box.min.x && x - radius < box.max.x
+        && z + radius > box.min.z && z - radius < box.max.z && y < box.max.y);
   }
 
   const chunks: { chunk: THREE.Object3D; bounds: THREE.Box3 }[] = [];
@@ -367,7 +368,7 @@ export async function createCityScene(host: HTMLDivElement, selection: VehicleSe
     },
     render(pose: Pose, y: number, mode: CameraMode, playerHeight: number, graphics: CityGraphics, hour: number,
       time: number, dt: number, rainy: boolean, swimming: boolean, ridingTrain: boolean,
-      transfer?: Pose & { side: number; blend: number }) {
+      transfer?: Pose & { side: number; blend: number }, speed = 0, onFoot = false) {
       if (currentGraphics !== graphics) {
         const { distance, pixels, shadow } = cityGraphics[graphics];
         currentGraphics = graphics;
@@ -442,12 +443,13 @@ export async function createCityScene(host: HTMLDivElement, selection: VehicleSe
       }
       const sn = Math.sin(pose.yaw);
       const cs = Math.cos(pose.yaw);
-      aim.set(pose.x - sn * 3, y + 0.65, pose.z - cs * 3);
+      const lead = onFoot ? 0.95 : Math.max(-1.6, Math.min(4.8, 2.2 + speed * 0.24));
+      aim.set(pose.x - sn * lead, y + 0.8, pose.z - cs * lead);
       if (mode === "Overhead") desired.set(pose.x, y + 24, pose.z + 0.06);
       else if (ridingTrain) desired.set(pose.x + 14, y + 7, pose.z + cs * 11);
       else {
-        const distance = playerHeight > 2 ? 11.7 : 8.4;
-        desired.set(pose.x + sn * distance, y + 4.1 + playerHeight * 0.33, pose.z + cs * distance);
+        const distance = onFoot ? 5.7 : playerHeight > 2 ? 11.7 : 7.8 + Math.abs(speed) * 0.19;
+        desired.set(pose.x + sn * distance, y + (onFoot ? 2.75 : 4 + playerHeight * 0.35), pose.z + cs * distance);
       }
       if (transfer) {
         const flank = Math.cos(transfer.yaw) * transfer.side;

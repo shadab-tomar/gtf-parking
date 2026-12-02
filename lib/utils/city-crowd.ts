@@ -4,6 +4,7 @@ import type { GLTF } from "three/addons/loaders/GLTFLoader.js";
 import { createCityAvatar, createPedestrian, type CityPersonPose } from "./city-people";
 import { defaultGarage } from "./garage";
 import { buildPlayerVehicle, loadPlayerVehicle } from "./player-vehicle";
+import { canPassPedestrian, containsCityBody, type CityBody } from "./city-motion";
 import { cityFootMotion, junctions, trafficSignal } from "./city-rules";
 import { trafficRoutes } from "./city-transit";
 import { createVehicleWheels } from "./vehicle-wheels";
@@ -29,7 +30,7 @@ export function createCityCrowd(scene: THREE.Scene, [hero, characters]: readonly
   const matrix = new THREE.Matrix4();
   const traffic = Array.from({ length: 12 }, (_, index) => {
     const route = trafficRoutes[index % trafficRoutes.length];
-    const distance = (Math.floor(index / trafficRoutes.length) + 0.36) / 4 * route.length;
+    const distance = (Math.floor(index / trafficRoutes.length) + 0.36) / Math.ceil(12 / trafficRoutes.length) * route.length;
     const pose = { x: 0, z: 0, yaw: 0 };
     route.sample(distance, pose);
     const variant = Math.floor(index / trafficRoutes.length + index) % trafficRoster.length;
@@ -38,7 +39,7 @@ export function createCityCrowd(scene: THREE.Scene, [hero, characters]: readonly
     model.customize(defaultGarage.cars[id]);
     model.root.visible = false;
     scene.add(model.root);
-    return { route, distance, pose, speed: 0, model, wheels: createVehicleWheels(model.root, "") };
+    return { route, distance, pose, body: { ...pose, width: model.size.x, length: model.size.z }, speed: 0, model, wheels: createVehicleWheels(model.root, "") };
   });
   const pedestrians = Array.from({ length: 17 }, (_, index) => {
     const junction = junctions[index % junctions.length];
@@ -54,6 +55,8 @@ export function createCityCrowd(scene: THREE.Scene, [hero, characters]: readonly
   });
   let honkAt = 0;
   let lastTrafficCount = 0;
+  let lastPeopleCount = 0;
+  const nextTraffic = { x: 0, z: 0, yaw: 0 };
 
   function wing(side: number, swing: number) {
     part.position.set(side * 0.31, 0, 0);
@@ -66,16 +69,31 @@ export function createCityCrowd(scene: THREE.Scene, [hero, characters]: readonly
 
   return {
     contains(x: number, z: number) {
-      return traffic.slice(0, lastTrafficCount).some(({ pose }) =>
-        (x - pose.x) ** 2 + (z - pose.z) ** 2 < 1.3 ** 2);
+      for (let index = 0; index < lastTrafficCount; index++) {
+        if (containsCityBody(x, z, traffic[index].body, 0.12)) return true;
+      }
+      return false;
+    },
+    pedestrianAt(x: number, z: number) {
+      for (let index = 0; index < lastPeopleCount; index++) {
+        const walker = pedestrians[index];
+        if (walker.tracked && (x - walker.pose.x) ** 2 + (z - walker.pose.z) ** 2 < 0.38 ** 2) return true;
+      }
+      return false;
+    },
+    canWalk(fromX: number, fromZ: number, x: number, z: number) {
+      return pedestrians.slice(0, lastPeopleCount).every((walker) => !walker.tracked || canPassPedestrian(fromX, fromZ, x, z, walker.pose));
     },
     update(pose: Pose, dt: number, time: number, trafficCount: number, peopleCount: number,
-      range: number, onHonk: () => void, player: CityPersonPose | null) {
+      range: number, onHonk: () => void, player: CityPersonPose | null,
+      stopTraffic: (body: CityBody) => boolean,
+      blocksPedestrian: (x: number, z: number) => boolean) {
       birds.count = 0;
       for (const { model } of traffic) model.root.visible = false;
       for (const { model } of pedestrians) model.root.visible = false;
       avatar.root.visible = false;
       lastTrafficCount = trafficCount;
+      lastPeopleCount = peopleCount;
       const playerOnFoot = player && player.seated !== 1;
       for (let index = 0; index < trafficCount; index++) {
         const vehicle = traffic[index];
@@ -94,13 +112,20 @@ export function createCityCrowd(scene: THREE.Scene, [hero, characters]: readonly
         const target = playerBlocking || carBlocking ? 0 : Math.min(7.2, signalDistance * 0.86);
         vehicle.speed = THREE.MathUtils.damp(vehicle.speed, target, target < vehicle.speed ? 5 : 2, dt);
         const step = Math.min(vehicle.speed * dt, signalDistance);
-        vehicle.distance = route.wrap(vehicle.distance + step);
-        route.sample(vehicle.distance, car);
+        const nextDistance = route.wrap(vehicle.distance + step);
+        route.sample(nextDistance, nextTraffic);
+        const candidate = { ...vehicle.body, ...nextTraffic };
+        if (stopTraffic(candidate)) vehicle.speed = 0;
+        else {
+          vehicle.distance = nextDistance;
+          Object.assign(car, nextTraffic);
+          Object.assign(vehicle.body, nextTraffic);
+        }
         if (sqDistance > range * range) continue;
         vehicle.model.root.visible = true;
         vehicle.model.root.position.set(car.x, 0.02, car.z);
         vehicle.model.root.rotation.y = car.yaw;
-        vehicle.wheels(step, 0);
+        vehicle.wheels(vehicle.speed ? step : 0, 0);
       }
       for (let index = 0; index < peopleCount; index++) {
         const walker = pedestrians[index];
@@ -126,15 +151,40 @@ export function createCityCrowd(scene: THREE.Scene, [hero, characters]: readonly
         const d = (sx - pose.x) ** 2 + (sz - pose.z) ** 2;
         walker.dodge = THREE.MathUtils.damp(walker.dodge, !playerOnFoot && d < 3.6 ** 2 ? 2.7 : 0, 5, dt);
         const alongStreet = walker.boulevard || walker.crossing;
-        const x = sx + (alongStreet ? 0 : side * walker.dodge);
-        const z = sz + (alongStreet ? direction * walker.dodge : 0);
-        const { speed, yaw } = cityFootMotion(walker.tracked ? x - walker.pose.x : 0,
-          walker.tracked ? z - walker.pose.z : 0, walker.pose.yaw, dt);
+        const desiredX = sx + (alongStreet ? 0 : side * walker.dodge);
+        const desiredZ = sz + (alongStreet ? direction * walker.dodge : 0);
+        const previous = walker.pose;
+        const dx = desiredX - previous.x;
+        const dz = desiredZ - previous.z;
+        const fraction = Math.min(1, 2.05 * dt / Math.max(0.001, Math.hypot(dx, dz)));
+        const moveX = dx * fraction;
+        const moveZ = dz * fraction;
+        const nearby = (x: number, z: number) => !blocksPedestrian(x, z) && (!playerOnFoot || canPassPedestrian(walker.tracked ? previous.x : x, walker.tracked ? previous.z : z, x, z, pose))
+          && pedestrians.slice(0, peopleCount).every((other) => other === walker || !other.tracked
+            || canPassPedestrian(walker.tracked ? previous.x : x, walker.tracked ? previous.z : z, x, z, other.pose));
+        let x = previous.x;
+        let z = previous.z;
+        if (!walker.tracked) {
+          const spawn = [0, 0.9, -0.9, 1.8, -1.8].map((offset) => ({ x: desiredX + offset, z: desiredZ }))
+            .find((point) => nearby(point.x, point.z));
+          if (!spawn) continue;
+          x = spawn.x;
+          z = spawn.z;
+        } else if (nearby(x + moveX, z + moveZ)) {
+          x += moveX;
+          z += moveZ;
+        } else {
+          const detour = [[moveX, 0], [0, moveZ], [-moveZ, moveX], [moveZ, -moveX]]
+            .find(([stepX, stepZ]) => Math.hypot(stepX, stepZ) > 0.0001 && nearby(x + stepX, z + stepZ));
+          if (detour) { x += detour[0]; z += detour[1]; }
+        }
+        const { speed, yaw } = cityFootMotion(walker.tracked ? x - previous.x : 0,
+          walker.tracked ? z - previous.z : 0, previous.yaw, dt);
         walker.tracked = true;
         walker.pose.x = x;
         walker.pose.z = z;
         walker.pose.yaw = yaw;
-        if (d > range * range * 0.48) continue;
+        if ((x - pose.x) ** 2 + (z - pose.z) ** 2 > range * range * 0.48) continue;
         if (time >= walker.nextHeight) {
           walker.groundY = groundHeight(x, z);
           walker.nextHeight = time + 0.16 + index * 0.005;

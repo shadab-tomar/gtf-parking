@@ -5,6 +5,7 @@ import { createCityCrowd } from "./city-crowd";
 import { sampleCarTransfer, type CarTransfer } from "./city-car-transfer";
 import { type CityGraphics, cityGraphics, createCityScene } from "./city-scene";
 import { placeVehicle, stopVehicle } from "./city-vehicles";
+import { cityBodiesTouch, cityGroundMotion, citySteering, containsCityBody, type CityBody } from "./city-motion";
 import { cityFootMotion, crossedRed, isDeepWater } from "./city-rules";
 import { saveCity, type CitySave } from "./city-save";
 import { busRoute, nextTransitStop } from "./city-transit";
@@ -61,6 +62,7 @@ export async function createCitySession(host: HTMLDivElement, saved: CitySave, s
   let mode: Mode = "drive";
   if (walkingPose) mode = isDeepWater(player.x, player.z) ? "swim" : "walk";
   let y = mode === "swim" ? -1.48 : world.height(player.x, player.z);
+  let vertical = 0;
   let hour = saved.hour;
   let time = 0;
   let violations = saved.violations;
@@ -98,20 +100,28 @@ export async function createCitySession(host: HTMLDivElement, saved: CitySave, s
     return Math.hypot(a.x - b.x, a.z - b.z);
   }
   function busContains(x: number, z: number) {
-    const dx = x - busPose.x;
-    const dz = z - busPose.z;
-    const sn = Math.sin(busPose.yaw);
-    const cs = Math.cos(busPose.yaw);
-    return Math.abs(dx * cs - dz * sn) < 1.29 && Math.abs(dx * sn + dz * cs) < 3.69;
+    return containsCityBody(x, z, { ...busPose, width: 2.5, length: 7.35 });
+  }
+  function carContains(x: number, z: number) {
+    return cars.some((car) => (mode !== "drive" || car !== activeCar)
+      && containsCityBody(x, z, { ...car.pose, width: car.width, length: car.length }, 0.05));
+  }
+  function playerBody(): CityBody {
+    return { ...player, width: mode === "driveBus" ? 2.38 : activeCar.width, length: mode === "driveBus" ? 7.24 : activeCar.length };
   }
   const brakingArea: FreeDriveArea = {
     speedLimit: 14.4,
     blocked(x, z) {
-      return world.blocked(x, z) || (mode !== "driveBus" && busContains(x, z)) || crowd.contains(x, z)
-        || cars.some((car) => car !== activeCar && (x - car.pose.x) ** 2 + (z - car.pose.z) ** 2 < 1.43 ** 2);
+      return world.blocked(x, z, y) || (mode !== "driveBus" && busContains(x, z)) || crowd.contains(x, z)
+        || crowd.pedestrianAt(x, z) || carContains(x, z);
     },
   };
   const busArea: FreeDriveArea = { ...brakingArea, speedLimit: 9.4, body: { width: 2.38, length: 7.24 } };
+  function applyGround(dt: number) {
+    const next = cityGroundMotion(y, vertical, world.height(player.x, player.z, y + 1.2), dt);
+    y = next.height;
+    vertical = next.velocity;
+  }
   function persist() {
     const { x, z, yaw } = player;
     const pose = mode === "train" ? { x: stations[trainIndex].x - 5, z: stations[trainIndex].z, yaw }
@@ -122,6 +132,7 @@ export async function createCitySession(host: HTMLDivElement, saved: CitySave, s
     stopVehicle(player, pose);
     y = world.height(pose.x, pose.z);
     stepDebt = 0;
+    vertical = 0;
     footSpeed = 0;
   }
   function leaveVehicle(pose: Pose, swim = false, offset = -2.05) {
@@ -307,8 +318,12 @@ export async function createCitySession(host: HTMLDivElement, saved: CitySave, s
       const angle = Math.atan2(-x, -z);
       const nextX = player.x + Math.sin(-angle) * pace * dt * magnitude;
       const nextZ = player.z - Math.cos(angle) * pace * dt * magnitude;
-      if (!world.blocked(nextX, player.z, y) && !busContains(nextX, player.z)) player.x = nextX;
-      if (!world.blocked(player.x, nextZ, y) && !busContains(player.x, nextZ)) player.z = nextZ;
+      function canWalk(x: number, z: number) {
+        return !world.blocked(x, z, y, 0.28) && !busContains(x, z) && !carContains(x, z)
+          && !crowd.contains(x, z) && crowd.canWalk(player.x, player.z, x, z);
+      }
+      if (canWalk(nextX, player.z)) player.x = nextX;
+      if (canWalk(player.x, nextZ)) player.z = nextZ;
     }
     const motion = cityFootMotion(player.x - fromX, player.z - fromZ, player.yaw, dt);
     player.yaw = motion.yaw;
@@ -325,7 +340,7 @@ export async function createCitySession(host: HTMLDivElement, saved: CitySave, s
       }
     } else {
       stamina = Math.min(100, stamina + dt * 14);
-      y = MathUtils.damp(y, world.height(player.x, player.z, y + 0.86), 13, dt);
+      applyGround(dt);
     }
   }
   return {
@@ -441,7 +456,8 @@ export async function createCitySession(host: HTMLDivElement, saved: CitySave, s
           const { x, z, speed } = player;
           stepDebt += dt;
           while (stepDebt >= driveStep) {
-            advanceDrive(player, input, mode === "drive" ? brakingArea : busArea, driveStep, 0, activeCar.selection.id);
+            advanceDrive(player, { ...input, steering: citySteering(input.steering, player.speed) },
+              mode === "drive" ? brakingArea : busArea, driveStep, 0, activeCar.selection.id);
             stepDebt -= driveStep;
           }
           if (crossedRed(x, z, player.x, player.z, time)) {
@@ -454,7 +470,10 @@ export async function createCitySession(host: HTMLDivElement, saved: CitySave, s
             activeCar.panels.rearDoors = false;
           }
           const wet = isDeepWater(player.x, player.z);
-          y = wet ? -1.07 : world.height(player.x, player.z);
+          if (wet) {
+            y = -1.07;
+            vertical = 0;
+          } else applyGround(dt);
           if (mode === "drive") {
             const direction = Math.sign(player.speed) || Math.sign(speed);
             activeCar.updateWheels(Math.hypot(player.x - x, player.z - z) * direction, player.steering);
@@ -509,12 +528,15 @@ export async function createCitySession(host: HTMLDivElement, saved: CitySave, s
         const benchAvatar = mode === "sit" && sitting ? { y, seated: MathUtils.smoothstep(sitting.progress, 0.18, 1),
           swimming: false } : null;
         crowd.update(player, dt, time, preset.traffic, preset.people, preset.distance, onHonk,
-          transferAvatar ?? standingAvatar ?? seatedAvatar ?? benchAvatar);
+          transferAvatar ?? standingAvatar ?? seatedAvatar ?? benchAvatar,
+          (body) => (mode === "drive" || mode === "driveBus") && cityBodiesTouch(body, playerBody()),
+          (x, z) => world.blocked(x, z, 0, 0.24) || busContains(x, z) || carContains(x, z)
+            || (mode === "drive" && containsCityBody(x, z, playerBody(), 0.22)));
       }
       const height = mode === "drive" ? activeCar.height : mode === "driveBus" ? 2.38 : 1.55;
       world.render(onFoot ? { ...player, yaw: 0 } : player, y, camera, mode === "drive" || mode === "driveBus" ? y + height : height, graphics, hour,
         time, dt, time % 168 > 128, mode === "swim", mode === "train",
-        transition && !world.reduced.matches ? { ...transition.car.pose, side: transition.side, blend: Math.sin(Math.PI * progress) } : undefined);
+        transition && !world.reduced.matches ? { ...transition.car.pose, side: transition.side, blend: Math.sin(Math.PI * progress) } : undefined, player.speed, onFoot);
     },
     frame(): CityFrame {
       const car = (mode === "walk" ? nearestCar() : activeCar) ?? activeCar;
