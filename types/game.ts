@@ -15,10 +15,20 @@ export interface Obstacle extends Pose {
   campaignExtra?: true;
 }
 
+export interface ApproachGate extends Pose {
+  direction: "D" | "R";
+  centerTolerance: number;
+  angleTolerance: number;
+}
+
 export interface ParkingBay extends Pose {
   width: number;
   length: number;
   id: string;
+  approach?: ApproachGate;
+  requireFacing?: true;
+  centerTolerance?: number;
+  angleTolerance?: number;
 }
 
 export interface Level {

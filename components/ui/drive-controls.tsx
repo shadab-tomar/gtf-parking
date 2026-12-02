@@ -9,41 +9,66 @@ const names: Record<Gear, string> = { P: "Park", R: "Reverse", N: "Neutral", D: 
 const toDegrees = 180 / Math.PI;
 const maxRotation = 125;
 
+interface WheelDrag {
+  pointerId: number;
+  centerX: number;
+  centerY: number;
+  deadZone: number;
+  rotation: number;
+  angle: number | null;
+}
+
 interface Props {
   steering: number;
   gear: Gear;
   active: boolean;
+  layout?: "console";
   onGear: (gear: Gear) => void;
   onSteer: (steering: number | null) => void;
   onAction: (action: Action, active: boolean) => void;
 }
 
-function wheelAngle(event: PointerEvent<HTMLButtonElement>) {
-  const rect = event.currentTarget.getBoundingClientRect();
-  return Math.atan2(event.clientX - rect.left - rect.width / 2, rect.top + rect.height / 2 - event.clientY) * toDegrees;
+function wheelAngle(x: number, y: number, drag: WheelDrag) {
+  const dx = x - drag.centerX;
+  const dy = drag.centerY - y;
+  return Math.hypot(dx, dy) < drag.deadZone ? null : Math.atan2(dx, dy) * toDegrees;
 }
 
-export function DriveControls({ steering, gear, active, onGear, onSteer, onAction }: Props) {
-  const drag = useRef<{ angle: number; rotation: number } | null>(null);
+export function DriveControls({ steering, gear, active, layout, onGear, onSteer, onAction }: Props) {
+  const drag = useRef<WheelDrag | null>(null);
   const [shiftPosition, setShiftPosition] = useState<number | null>(null);
 
   function startWheel(event: PointerEvent<HTMLButtonElement>) {
     if (!active || event.button !== 0 || drag.current) return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    drag.current = { angle: wheelAngle(event), rotation: steering * maxRotation };
+    const rect = event.currentTarget.getBoundingClientRect();
+    const gesture: WheelDrag = {
+      pointerId: event.pointerId,
+      centerX: rect.left + rect.width / 2,
+      centerY: rect.top + rect.height / 2,
+      deadZone: rect.width * 0.13,
+      rotation: steering * maxRotation,
+      angle: null,
+    };
+    gesture.angle = wheelAngle(event.clientX, event.clientY, gesture);
+    drag.current = gesture;
     onSteer(steering);
   }
 
   function dragWheel(event: PointerEvent<HTMLButtonElement>) {
-    if (!drag.current || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
-    const angle = wheelAngle(event);
-    const change = (angle - drag.current.angle + 540) % 360 - 180;
-    const rotation = Math.max(-maxRotation, Math.min(maxRotation, drag.current.rotation + change));
-    drag.current = { angle, rotation };
-    onSteer(rotation / maxRotation);
+    const gesture = drag.current;
+    if (!gesture || gesture.pointerId !== event.pointerId || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    const angle = wheelAngle(event.clientX, event.clientY, gesture);
+    const previousAngle = gesture.angle;
+    gesture.angle = angle;
+    if (angle === null || previousAngle === null) return;
+    const change = (angle - previousAngle + 540) % 360 - 180;
+    gesture.rotation = Math.max(-maxRotation, Math.min(maxRotation, gesture.rotation + change));
+    onSteer(gesture.rotation / maxRotation);
   }
 
-  function stopWheel() {
+  function stopWheel(event: PointerEvent<HTMLButtonElement>) {
+    if (drag.current?.pointerId !== event.pointerId) return;
     drag.current = null;
     onSteer(null);
   }
@@ -56,7 +81,9 @@ export function DriveControls({ steering, gear, active, onGear, onSteer, onActio
 
   function shiftAtPoint(event: PointerEvent<HTMLSpanElement>) {
     const bounds = event.currentTarget.getBoundingClientRect();
-    const ratio = (event.clientY - bounds.top) / bounds.height;
+    const ratio = layout === "console"
+      ? (event.clientX - bounds.left) / bounds.width
+      : (event.clientY - bounds.top) / bounds.height;
     const edge = 0.5 / gears.length;
     setShiftPosition(Math.max(edge, Math.min(1 - edge, ratio)));
     const slot = Math.max(0, Math.min(gears.length - 1, Math.floor(ratio * gears.length)));
@@ -64,7 +91,7 @@ export function DriveControls({ steering, gear, active, onGear, onSteer, onActio
   }
 
   return (
-    <div className="drive-controls">
+    <div className="drive-controls" data-layout={layout}>
       <div className="steering-cluster">
         <button type="button" className="wheel-hit" aria-label="Steering wheel. Drag to turn, or use left and right arrows"
           disabled={!active}
@@ -93,7 +120,7 @@ export function DriveControls({ steering, gear, active, onGear, onSteer, onActio
             if (active && event.currentTarget.hasPointerCapture(event.pointerId)) shiftAtPoint(event);
             setShiftPosition(null);
           }} onPointerCancel={() => setShiftPosition(null)} onLostPointerCapture={() => setShiftPosition(null)}>
-          <i style={shiftPosition === null ? undefined : { top: `${shiftPosition * 100}%` }} />
+          <i style={shiftPosition === null ? undefined : { [layout === "console" ? "left" : "top"]: `${shiftPosition * 100}%` }} />
         </span>
         {gears.map((value) => (
           <button key={value} type="button" className="gear"
@@ -120,7 +147,7 @@ export function DriveControls({ steering, gear, active, onGear, onSteer, onActio
                 }}
                 onKeyUp={() => onAction(action, false)}
                 onBlur={() => onAction(action, false)}>
-                <i /><i /><i /><i />
+                <span className="pedal-face" aria-hidden="true"><i /><i /><i /><i /></span>
               </button>
               <span className="control-caption">{label}</span>
             </div>

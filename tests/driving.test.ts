@@ -202,44 +202,84 @@ test("endless trials expand the lot and leave clearance on a playable route", ()
   let length = LOT_LENGTH;
   let bayWidth = trials.at(-1)!.bay.width;
   const names = new Set<string>();
+  const lateFinishHeadings = new Set<number>();
+  const seen = new Set<string>();
   for (const number of numbers) {
-    const { level: generated, route } = createEndlessTrial(trials, number);
+    const { level: generated, route, signature } = createEndlessTrial(trials, number, { excluded: seen });
+    assert.equal(seen.has(signature), false);
+    seen.add(signature);
     assert.equal(generated.id, `endless-${number}`);
     assert.ok(generated.lot && generated.lot.width > width && generated.lot.length > length);
-    assert.ok(generated.bay.width < bayWidth && generated.bay.width >= 2.03);
+    assert.ok(generated.bay.width < bayWidth && generated.bay.width >= 1.99);
     width = generated.lot.width;
     length = generated.lot.length;
     bayWidth = generated.bay.width;
     names.add(generated.name);
+    if (number > 30) lateFinishHeadings.add(Math.round(generated.bay.yaw * 100));
     const completed = replayTrial(generated, route, 0.065);
     assert.equal(generated.stops?.length, number < 20 ? 1 : number < 40 ? 2 : 3);
     assert.equal(completed.stopIndex, generated.stops?.length);
     assert.equal(completed.result, "parked", `Trial ${number}`);
   }
   assert.equal(names.size, 4);
+  assert.ok(lateFinishHeadings.size > 35);
   assert.deepEqual(createEndlessTrial(trials, 1000), createEndlessTrial(trials, 1000));
 });
 
 test("the first parking stop advances the target without completing or resetting the trial", () => {
   const { level: generated, route } = createEndlessTrial(trials, 11);
-  const first = replayTrial(generated, route.slice(0, 2));
+  const firstStop = route.findIndex(([gear]) => gear === "P");
+  const first = replayTrial(generated, route.slice(0, firstStop + 1));
   assert.equal(first.stopIndex, 1);
   assert.equal(first.result, null);
   assert.ok(generated.stops && Math.hypot(first.x - generated.stops[0].x, first.z - generated.stops[0].z) < 0.34);
   assert.equal(first.speed, 0);
 });
 
-test("higher endless trials require steering before parking at the first checkpoint", () => {
-  for (const number of [40, 80, 250, 10000]) {
+test("every early checkpoint requires the bent approach and gets tighter by step and level", () => {
+  let previous: Level | undefined;
+  for (const number of [19, 20, 21, 29, 30, 31, 40, 80, 250, 10000]) {
     const { level: trial, route } = createEndlessTrial(trials, number);
-    const stop = route.findIndex(([gear]) => gear === "P");
-    assert.ok(route.slice(0, stop).some(([, steering]) => steering !== 0), trial.id);
-    const approach = route.slice(0, stop + 1);
-    const completedStop = replayTrial(trial, approach, 0.065);
-    assert.equal(completedStop.stopIndex, 1, trial.id);
-    assert.equal(completedStop.impact, null, trial.id);
-    assert.equal(replayTrial(trial, approach.map(([gear, , frames]) => [gear, 0, frames])).stopIndex, 0, trial.id);
+    const stops = trial.stops ?? [];
+    for (const [index, stop] of stops.entries()) {
+      const prefix = route.slice(0, index * 5);
+      const leg = route.slice(index * 5, index * 5 + 5);
+      assert.ok(stop.approach && stop.centerTolerance && stop.angleTolerance, trial.id);
+      assert.equal(replayTrial(trial, [...prefix, ...leg], 0.065).stopIndex, index + 1, trial.id);
+      assert.equal(replayTrial(trial, [...prefix, ...leg.map(([gear, , frames]) => [gear, 0, frames] as const)]).stopIndex,
+        index, `Straight approach to stop ${index + 1} must fail on ${trial.id}`);
+      if (index) {
+        assert.ok(stop.width < stops[index - 1].width);
+        assert.ok(stop.length < stops[index - 1].length);
+        assert.ok(stop.centerTolerance < stops[index - 1].centerTolerance!);
+        assert.ok(stop.approach.angleTolerance < stops[index - 1].approach!.angleTolerance);
+      }
+      const previousStop = previous?.stops?.[index];
+      if (previousStop) {
+        assert.ok(stop.centerTolerance < previousStop.centerTolerance!);
+        assert.ok(stop.approach.centerTolerance < previousStop.approach!.centerTolerance);
+      }
+    }
+    assert.ok(trial.bay.width < stops.at(-1)!.width);
+    assert.ok(trial.bay.length < stops.at(-1)!.length);
+    assert.ok(trial.bay.centerTolerance! < stops.at(-1)!.centerTolerance!);
+    assert.ok(trial.bay.angleTolerance! < stops.at(-1)!.angleTolerance!);
+    previous = trial;
   }
+});
+
+test("a bay starts its parking timer only after the driver passes its approach gate", () => {
+  const { level } = createEndlessTrial(trials, 31);
+  const bay = level.stops![0];
+  const driveInput = { gear: "P", throttle: false, brake: true, steering: 0 } as const;
+  const state = createDriveState(bay);
+  for (let i = 0; i < 120; i++) advanceDrive(state, driveInput, level, 1 / 120);
+  assert.equal(state.stopIndex, 0);
+  assert.equal(state.aligned, false);
+  state.gatePassed = true;
+  for (let i = 0; i < 120; i++) advanceDrive(state, driveInput, level, 1 / 120);
+  assert.equal(state.stopIndex, 1);
+  assert.equal(state.gatePassed, false);
 });
 
 test("the extended asphalt is drivable past the original lot wall", () => {
@@ -249,4 +289,31 @@ test("the extended asphalt is drivable past the original lot wall", () => {
   for (let i = 0; i < 100; i++) advanceDrive(car, input, trial, 1 / ticks);
   assert.ok(car.x > LOT_WIDTH / 2);
   assert.equal(car.impact, null);
+});
+
+test("endless history rejects a previously seen checkpoint layout and restores a saved alternate", () => {
+  const first = createEndlessTrial(trials, 71);
+  const excluded = new Set([first.signature]);
+  const alternate = createEndlessTrial(trials, 71, { excluded });
+  assert.notEqual(alternate.signature, first.signature);
+  assert.equal(replayTrial(alternate.level, alternate.route, 0.065).result, "parked");
+  assert.deepEqual(createEndlessTrial(trials, 71, { excluded, previous: alternate.signature }), alternate);
+});
+
+test("precision bays reject an off-center car or one facing away from the nose marker", () => {
+  const { level } = createEndlessTrial(trials, 31);
+  const bay = level.stops![0];
+  const driveInput = { gear: "P", throttle: false, brake: true, steering: 0 } as const;
+  const offset = (bay.centerTolerance ?? 0) + 0.02;
+  const starts = [
+    { ...bay, yaw: bay.yaw + Math.PI },
+    { ...bay, x: bay.x + Math.cos(bay.yaw) * offset, z: bay.z - Math.sin(bay.yaw) * offset },
+  ];
+  for (const start of starts) {
+    const state = createDriveState(start);
+    state.gatePassed = true;
+    for (let i = 0; i < 120; i++) advanceDrive(state, driveInput, level, 1 / 120);
+    assert.equal(state.stopIndex, 0);
+    assert.equal(state.parkedFor, 0);
+  }
 });

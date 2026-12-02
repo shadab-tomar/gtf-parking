@@ -21,9 +21,9 @@ export function createCabinCameras(renderer: THREE.WebGLRenderer, scene: THREE.S
     const cs = Math.cos(yaw);
     // Mount the camera just past the bumper so the body's own mesh cannot hide the bay.
     rear.position.set(x + sn * 1.88, 1.23, z + cs * 1.88);
-    rear.lookAt(x + sn * 6.8, 0.18, z + cs * 6.8);
+    rear.lookAt(x + sn * 5.6, 0.08, z + cs * 5.6);
     rear.aspect = aspect;
-    rear.fov = Math.max(49, THREE.MathUtils.radToDeg(2 * Math.atan(0.55 / aspect)));
+    rear.fov = Math.max(49, THREE.MathUtils.radToDeg(2 * Math.atan(0.78 / aspect)));
     rear.updateProjectionMatrix();
     return rear;
   }

@@ -1,4 +1,4 @@
-import type { Gear, Level, Obstacle, ParkingBay, Pose } from "../../types/game.ts";
+import type { ApproachGate, Gear, Level, Obstacle, ParkingBay, Pose } from "../../types/game.ts";
 import { advanceDrive, createDriveState, LOT_LENGTH, LOT_WIDTH, STALL_SPACING, obstaclesOverlap, parkingRow } from "./driving.ts";
 
 type Route = readonly (readonly [gear: Gear, steering: -1 | 0 | 1, frames: number])[];
@@ -61,23 +61,37 @@ function fromOrigin(pose: Pose, origin: Pose): Pose {
   };
 }
 
-function leadIn(template: Level, destination: Pose, gear: Gear, count: number, pressure: number, turn: number) {
+function bayLimits(pressure: number, index: number) {
+  return {
+    width: 2.15 - 0.08 * pressure - index * 0.024,
+    length: 3.94 - 0.12 * pressure - index * 0.052,
+    centerTolerance: 0.155 - 0.065 * pressure - index * 0.019,
+    angleTolerance: (6.5 - 2.2 * pressure - index * 0.65) * Math.PI / 180,
+    requireFacing: true as const,
+  };
+}
+
+function leadIn(template: Level, destination: Pose, gear: "D" | "R", pressure: number, turns: readonly number[], pattern: number) {
   const emptyLot: Level = {
     ...template, start: { x: 0, z: 0, yaw: 0 }, bay: { ...template.bay, width: 0, length: 0 },
     lot: { width: 250, length: 250 }, obstacles: [],
   };
   const moves: Array<Route[number]> = [];
   const parkLocations: Pose[] = [];
-  for (let index = 0; index < count; index++) {
-    if (turn > 0) {
-      const side = index % 2 === 0 ? 1 : -1;
-      const ticks = gear === "D" ? turn : Math.round(turn * 1.55);
-      const total = gear === "D" ? 180 : 245;
-      moves.push([gear, 0, total - ticks * 2 - 23], [gear, side, ticks], [gear, side === 1 ? -1 : 1, ticks], [gear, 0, 23]);
-    } else {
-      moves.push([gear, 0, gear === "D" ? 160 : 223]);
-    }
-    moves.push(["P", 0, 140]);
+  const entries: Array<{ pose: Pose; direction: "D" | "R" }> = [];
+  for (const [index, turn] of turns.entries()) {
+    const direction = pattern > 0 && turns.length > 1 && index % 2 === pattern % 2
+      ? (gear === "D" ? "R" : "D") : gear;
+    const side = turn > 0 ? 1 : -1;
+    const counter = side === 1 ? -1 : 1;
+    const ticks = direction === "D" ? Math.abs(turn) : Math.round(Math.abs(turn) * 1.55);
+    const layout = (pattern + index) % 3;
+    const attack = layout === 2 ? Math.round(ticks * 0.85) : ticks;
+    const correction = Math.round(ticks * (layout === 0 ? 0.57 : layout === 1 ? 0.72 : 0.48));
+    const straight = (direction === "D" ? 49 : 60) + Math.round(pressure * 20) + index * 6;
+    moves.push([direction, 0, straight], [direction, side, attack]);
+    entries.push({ pose: replayTrial(emptyLot, moves), direction });
+    moves.push([direction, counter, correction], [direction, 0, direction === "D" ? 42 : 63], ["P", 0, 140]);
     parkLocations.push(replayTrial(emptyLot, moves));
   }
   moves.push([gear, 0, 110 + Math.round(112 * pressure)], ["P", 0, 75]);
@@ -85,14 +99,40 @@ function leadIn(template: Level, destination: Pose, gear: Gear, count: number, p
   const yaw = destination.yaw - final.yaw;
   const offset = fromOrigin(final, { x: 0, z: 0, yaw });
   const start = { x: destination.x - offset.x, z: destination.z - offset.z, yaw };
-  const stops = parkLocations.map((pose, index) => ({
+  const stops = parkLocations.map((pose, index): ParkingBay & { approach: ApproachGate; centerTolerance: number; angleTolerance: number } => ({
     ...fromOrigin(pose, start),
-    id: `E0${index + 1}`, width: 2.28 - 0.17 * pressure, length: 4.35 - 0.15 * pressure,
+    id: `E0${index + 1}`,
+    ...bayLimits(pressure, index),
+    approach: {
+      ...fromOrigin(entries[index].pose, start),
+      direction: entries[index].direction,
+      centerTolerance: 0.38 - 0.16 * pressure - index * 0.04,
+      angleTolerance: (11 - 4 * pressure - index * 0.85) * Math.PI / 180,
+    },
   }));
   return { start, stops, moves };
 }
 
-export function createEndlessTrial(catalog: Level[], number: number): { level: Level; route: Route } {
+function courseSignature(level: Level) {
+  const cos = Math.cos(level.start.yaw);
+  const sin = Math.sin(level.start.yaw);
+  const points = [...(level.stops ?? []), level.bay];
+  const encode = (mirror: number) => points.map((point) => {
+    const dx = point.x - level.start.x;
+    const dz = point.z - level.start.z;
+    const angle = 2 * (point.yaw - level.start.yaw) * mirror;
+    return [Math.round((dx * cos - dz * sin) * mirror * 2.5), Math.round((dx * sin + dz * cos) * 2.5),
+      Math.round(Math.sin(angle) * 8), Math.round(Math.cos(angle) * 8)].join(".");
+  }).join("_");
+  const forward = encode(1);
+  const mirrored = encode(-1);
+  return forward < mirrored ? forward : mirrored;
+}
+
+interface CourseHistory { excluded?: ReadonlySet<string>; previous?: string }
+interface GeneratedTrial { level: Level; route: Route; signature: string }
+
+export function createEndlessTrial(catalog: Level[], number: number, history?: CourseHistory): GeneratedTrial {
   const depth = number - catalog.length;
   const pressure = depth / (depth + 32);
   const random = seededRandom(number);
@@ -102,17 +142,48 @@ export function createEndlessTrial(catalog: Level[], number: number): { level: L
   const intermediateStops = 1 + Number(depth >= 10) + Number(depth >= 30);
   const lot = { width: LOT_WIDTH + 5 + 19 * pressure + 10 * intermediateStops, length: LOT_LENGTH + 2 + 10 * pressure };
   const row = parkingRow(lot.width);
-  const turn = Math.round(16 + 30 * pressure);
-  const difficulties = depth < 5 ? [0] : [turn, Math.round(turn * 0.65), 0];
+  const turn = Math.round(35 + 16 * pressure);
+  const approach = Array.from({ length: intermediateStops }, () => {
+    const side = random() < 0.5 ? -1 : 1;
+    return side * Math.round(turn * (1 + 0.22 * random()));
+  });
+  const angle = (random() < 0.5 ? -1 : 1) * (0.09 + random() * 0.26);
+  const offset = { x: (random() - 0.5) * 6, z: (random() - 0.5) * 2.4 };
+  const difficulties = [1, 0.82, 0.68];
+  const placements = number > 30 ? [1, 0.5, 0] : [0];
+  const patterns = [1 + number % 3, 1 + (number + 1) % 3, 0];
+  let available: GeneratedTrial | undefined;
 
-  for (const slalom of difficulties) for (let attempt = 0; attempt < layouts.length; attempt++) {
+  for (const slalom of difficulties) for (const pattern of patterns) for (const placement of placements) for (let attempt = 0; attempt < layouts.length; attempt++) {
     const key = layouts[(preferred + attempt) % layouts.length];
+    const random = seededRandom(number + attempt * 167 + pattern * 709 + Math.round(placement * 10) * 1013
+      + Math.round(slalom * 100) * 101);
     const template = catalog.find((level) => level.id === key);
     if (!template) continue;
     const gear = endlessRoutes[key][0][0];
-    const { start, stops, moves } = leadIn(template, reflect(template.start, sx, sz), gear, intermediateStops, pressure, slalom);
-    const bay = reflect(template.bay, sx, sz);
-    if (bay.id[0] === "A" || bay.id[0] === "B") {
+    const place = <T extends Pose>(pose: T): T => {
+      const reflected = reflect(pose, sx, sz);
+      return {
+        ...reflected,
+        ...fromOrigin(reflected, { x: offset.x * placement, z: offset.z * placement, yaw: angle * placement }),
+      };
+    };
+    const turns = approach.map((value) => Math.round(value * slalom));
+    const { start, stops, moves } = leadIn(template, place(template.start), gear, pressure, turns, pattern);
+    if (stops.some((stop, index) => {
+      const previous = stops[index - 1] ?? start;
+      const gate = stop.approach;
+      const rotation = Math.acos(Math.cos(gate.yaw - previous.yaw));
+      const across = (stop.x - previous.x) * Math.cos(previous.yaw) - (stop.z - previous.z) * Math.sin(previous.yaw);
+      return rotation < gate.angleTolerance + Math.PI / 60 || Math.abs(across) < 0.36;
+    })) continue;
+    const finish = replayTrial({
+      ...template, bay: { ...template.bay, width: 0, length: 0 }, obstacles: [], lot: { width: 250, length: 250 },
+    }, endlessRoutes[key]);
+    const bay = place({ ...template.bay, x: finish.x, z: finish.z, yaw: finish.yaw });
+    if (placement) {
+      bay.id = "E" + String(stops.length + 1).padStart(2, "0");
+    } else if (bay.id[0] === "A" || bay.id[0] === "B") {
       const stall = Math.floor((bay.x - row.start) / STALL_SPACING) + 1;
       bay.id = `${bay.z < 0 ? "A" : "B"}${String(stall).padStart(2, "0")}`;
     }
@@ -128,12 +199,15 @@ export function createEndlessTrial(catalog: Level[], number: number): { level: L
       stops,
       bay: {
         ...bay,
-        width: 2.14 - 0.11 * pressure,
-        length: (key === "parallel" ? 4.75 : 4.35) - 0.15 * pressure,
+        ...bayLimits(pressure, stops.length),
       },
-      obstacles: template.obstacles.filter((obstacle) => !obstacle.campaignExtra).map((obstacle) => reflect(obstacle, sx, sz)),
+      obstacles: template.obstacles.filter((obstacle) => !obstacle.campaignExtra).map(place),
     };
     if (!hasRoom(level, route)) continue;
+
+    const signature = courseSignature(level);
+    if (history?.excluded?.has(signature)) continue;
+    if (history?.previous && history.previous !== signature && available) continue;
 
     const shift = (random() - 0.5) * 0.24;
     const shifted = { ...level, start: { ...level.start, x: level.start.x + shift } };
@@ -152,9 +226,9 @@ export function createEndlessTrial(catalog: Level[], number: number): { level: L
 
     for (const [index, stop] of stops.entries()) {
       const from = index === 0 ? level.start : stops[index - 1];
-      const portion = slalom ? 0.72 : 0.5;
+      const portion = 0.91;
       const gateCenter = { x: from.x + (stop.x - from.x) * portion, z: from.z + (stop.z - from.z) * portion };
-      const gap = 2.78 - 0.48 * pressure - index * 0.035;
+      const gap = 2.56 - 0.33 * pressure - index * 0.065;
       const gate: Obstacle[] = [-1, 1].map((side) => ({
         kind: "barrier", yaw: stop.yaw,
         x: gateCenter.x + Math.cos(stop.yaw) * side * (gap + 0.54) / 2,
@@ -166,7 +240,7 @@ export function createEndlessTrial(catalog: Level[], number: number): { level: L
 
     for (const extra of template.obstacles) {
       if (!extra.campaignExtra) continue;
-      const obstacle = reflect(extra, sx, sz);
+      const obstacle = place(extra);
       if (level.obstacles.some((existing) => obstaclesOverlap(existing, obstacle))) continue;
       const candidate = { ...level, obstacles: [...level.obstacles, obstacle] };
       if (hasRoom(candidate, route)) level = candidate;
@@ -188,7 +262,10 @@ export function createEndlessTrial(catalog: Level[], number: number): { level: L
         added++;
       }
     }
-    return { level, route };
+    const generated = { level, route, signature };
+    if (!history?.previous || history.previous === signature) return generated;
+    available = generated;
   }
+  if (available) return available;
   throw new Error(`No verified layout for trial ${number}`);
 }

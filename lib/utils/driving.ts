@@ -51,6 +51,7 @@ export interface DriveInput {
   steering: number;
   throttle: boolean;
   brake: boolean;
+  creep?: boolean;
   gear: Gear;
 }
 
@@ -63,6 +64,7 @@ export interface DriveState extends Pose {
   parkedFor: number;
   stopIndex: number;
   aligned: boolean;
+  gatePassed: boolean;
   result: "parked" | "failed" | null;
 }
 
@@ -79,11 +81,20 @@ export function obstacleSize(obstacle: Obstacle): { width: number; length: numbe
 }
 
 export function createDriveState(start: Pose): DriveState {
-  return { ...start, speed: 0, steering: 0, elapsed: 0, impact: null, impactAt: null, parkedFor: 0, stopIndex: 0, aligned: false, result: null };
+  return { ...start, speed: 0, steering: 0, elapsed: 0, impact: null, impactAt: null, parkedFor: 0, stopIndex: 0, aligned: false, gatePassed: false, result: null };
 }
 
 export function activeBay(level: Level, stopIndex: number) {
   return level.stops?.[stopIndex] ?? level.bay;
+}
+
+export function steeringCurvature(steering: number) {
+  return Math.tan(steering * 0.6) / 2.25;
+}
+
+export function playerOutline(vehicle: VehicleId | "both") {
+  return vehicle === "both" ? validationOutline
+    : vehicle === "thar" || vehicle === "gt" ? vehicleOutlines[vehicle] : rosterFootprints[vehicle].outline;
 }
 
 function footprint({ x, z, yaw, width, length }: Footprint, outline = rectangle) {
@@ -103,7 +114,7 @@ function separated(a: GroundPoint[], b: GroundPoint[]) {
   return a.some((start, index) => b.every((point) => edgeDistance(start, a[(index + 1) % a.length], point) <= 0));
 }
 
-function obstacleOutline(obstacle: Obstacle) {
+export function obstacleOutline(obstacle: Obstacle) {
   return footprint({ ...obstacle, ...obstacleSize(obstacle) }, obstacle.kind === "barrier" ? rectangle : carOutlines[obstacle.style ?? "hatch"]);
 }
 
@@ -147,9 +158,16 @@ function obstacleImpact(overlap: GroundPoint[], obstacle: GroundPoint[]): Ground
 }
 
 function fitsBay(car: Footprint, bay: Level["bay"], outline: Outline) {
-  if (Math.abs(Math.cos(car.yaw - bay.yaw)) < Math.cos(12 * Math.PI / 180)) return false;
   const sin = Math.sin(bay.yaw);
   const cos = Math.cos(bay.yaw);
+  const dx = car.x - bay.x;
+  const dz = car.z - bay.z;
+  const across = dx * cos - dz * sin;
+  const along = dx * sin + dz * cos;
+  const heading = Math.cos(car.yaw - bay.yaw);
+  if (Math.abs(across) > (bay.centerTolerance ?? bay.width / 2)
+    || Math.abs(along) > (bay.centerTolerance === undefined ? bay.length / 2 : bay.centerTolerance * 1.45)
+    || (bay.requireFacing ? heading : Math.abs(heading)) < Math.cos(bay.angleTolerance ?? Math.PI / 15)) return false;
   return footprint(car, outline).every(({ x, z }) => {
     const dx = x - bay.x;
     const dz = z - bay.z;
@@ -167,19 +185,20 @@ export interface FreeDriveArea {
 export function advanceDrive(state: DriveState, input: DriveInput, level: Level | FreeDriveArea, dt: number, clearance = 0, vehicle: VehicleId | "both" = "gt") {
   if (state.result) return;
   state.elapsed += dt;
-  const bodyOutline = vehicle === "both" ? validationOutline
-    : vehicle === "thar" || vehicle === "gt" ? vehicleOutlines[vehicle] : rosterFootprints[vehicle].outline;
+  const bodyOutline = playerOutline(vehicle);
 
   const freeDrive = "blocked" in level ? level : undefined;
   const topSpeed = input.gear === "D" ? freeDrive?.speedLimit ?? 5.35 : input.gear === "R" ? -3.1 : 0;
-  const target = input.throttle && !input.brake ? topSpeed : 0;
+  const creep = !freeDrive && input.creep ? Math.sign(topSpeed) * 0.65 : 0;
+  const target = input.brake ? 0 : input.throttle ? topSpeed : creep;
   const rate = input.brake || input.gear === "P" ? 13.5
-    : target === 0 ? 2.7
+    : target === 0 || !input.throttle && Math.abs(state.speed) >= Math.abs(target) ? 2.7
+    : !input.throttle ? 1.9
     : state.speed * target < 0 ? 8.4 : 4.3;
   state.speed += Math.sign(target - state.speed) * Math.min(Math.abs(target - state.speed), rate * dt);
   state.steering += (input.steering - state.steering) * (1 - Math.exp(-14 * dt));
 
-  const yaw = state.yaw - (state.speed / 2.25) * Math.tan(state.steering * 0.6) * dt;
+  const yaw = state.yaw - state.speed * steeringCurvature(state.steering) * dt;
   const direction = (yaw + state.yaw) / 2;
   const car = {
     x: state.x - Math.sin(direction) * state.speed * dt,
@@ -248,11 +267,23 @@ export function advanceDrive(state: DriveState, input: DriveInput, level: Level 
     state.yaw = yaw;
   }
 
-  state.aligned = fitsBay({ ...state, width: CAR_WIDTH, length: CAR_LENGTH }, activeBay(level, state.stopIndex), bodyOutline);
+  const bay = activeBay(level, state.stopIndex);
+  const gate = bay.approach;
+  if (gate && !state.gatePassed && (gate.direction === "D" ? state.speed > 0.1 : state.speed < -0.1)) {
+    const dx = state.x - gate.x;
+    const dz = state.z - gate.z;
+    const sin = Math.sin(gate.yaw);
+    const cos = Math.cos(gate.yaw);
+    state.gatePassed = Math.abs(dx * cos - dz * sin) <= gate.centerTolerance
+      && Math.abs(dx * sin + dz * cos) <= 0.22
+      && Math.cos(state.yaw - gate.yaw) >= Math.cos(gate.angleTolerance);
+  }
+  state.aligned = (!gate || state.gatePassed) && fitsBay({ ...state, width: CAR_WIDTH, length: CAR_LENGTH }, bay, bodyOutline);
   state.parkedFor = state.aligned && Math.abs(state.speed) < 0.13 ? state.parkedFor + dt : 0;
   if (state.parkedFor >= PARK_HOLD) {
     if (state.stopIndex < (level.stops?.length ?? 0)) {
       state.stopIndex++;
+      state.gatePassed = false;
       state.parkedFor = 0;
       state.aligned = false;
     } else state.result = "parked";

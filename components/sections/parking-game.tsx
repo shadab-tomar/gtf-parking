@@ -18,12 +18,42 @@ import { defaultGarage, garageKey, readGarage } from "@/lib/utils/garage";
 import type { GarageState, VehicleSelection } from "@/types/vehicle";
 import { cityDistricts, cityProgress } from "@/lib/utils/city-progress";
 import { driveStep, movementKeys, readDriveInput } from "@/lib/utils/drive-controls";
+import { parkingPrecision, sensorRange, type ParkingClearance } from "@/lib/utils/parking-assist";
+import { ghostAt, ghostInterval, maxGhostSamples, readParkingRecord, saveParkingRecord, type GhostSample } from "@/lib/utils/parking-records";
 
 const CityGame = lazy(() => import("./city-game"));
-const cameras: CameraMode[] = ["Overview", "Chase", "Overhead", "Cabin"];
+const cameras: CameraMode[] = ["Chase", "Overview", "Overhead", "Cabin"];
 const progressKey = "parkline-ratings-v1";
 const endlessProgressKey = "parkline-endless-v1";
 const audioKey = "parkline-sound";
+const routeHistoryKey = "parkline-course-history-v1";
+const hapticsKey = "parkline-haptics-v1";
+
+function loadCourseHistory() {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(routeHistoryKey) ?? "{}");
+    return stored && typeof stored === "object"
+      ? Object.fromEntries(Object.entries(stored).filter(([key, value]) => /^\d+$/.test(key) && typeof value === "string"))
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function prepareCourse(levels: Level[], index: number, history: Record<string, string>) {
+  const { [index]: previous, ...played } = history;
+  const generated = createEndlessTrial(levels, index + 1, { previous, excluded: new Set(Object.values(played)) });
+  return { index, level: generated.level, signature: generated.signature };
+}
+const clearBumpers: ParkingClearance = { front: Infinity, rear: Infinity };
+
+function sensorText(distance: number) {
+  return Number.isFinite(distance) ? `${Math.max(0.1, distance).toFixed(1)} m` : "Clear";
+}
+
+function sensorState(distance: number) {
+  return distance < 0.38 ? "near" : distance <= sensorRange ? "caution" : "clear";
+}
 type Overlay = "levels" | "pause" | "parked" | "failed" | null;
 const impactNames = { wall: "Wall", car: "Parked car", barrier: "Barrier" } as const;
 
@@ -64,9 +94,17 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
   const [{ index: levelIndex, level }, setTrial] = useState(() => ({ index: 0, level: levels[0] }));
   const [trialPage, setTrialPage] = useState(0);
   const [gear, setGear] = useState<Gear>("D");
-  const [camera, setCamera] = useState<CameraMode>("Overview");
+  const [camera, setCamera] = useState<CameraMode>("Chase");
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [soundReady, setSoundReady] = useState(false);
+  const [hapticsEnabled, setHapticsEnabled] = useState<boolean>();
+  const useHaptics = useRef(false);
+  const [ghostAvailable, setGhostAvailable] = useState(false);
+  const [ghostEnabled, setGhostEnabled] = useState(false);
+  const useGhost = useRef(false);
+  const [practice, setPractice] = useState(false);
+  const practiceRun = useRef(false);
+  const practiceCheckpoint = useRef<DriveState | null>(null);
   const [overlay, setOverlay] = useState<Overlay>("levels");
   const [started, setStarted] = useState(false);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
@@ -86,7 +124,8 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
   const [vehicle, setVehicle] = useState<VehicleSelection>(defaultGarage.cars.thar);
   const ratingsRef = useRef(ratings);
   const endlessProgress = useRef(0);
-  const upcomingTrial = useRef<{ index: number; level: Level } | null>(null);
+  const upcomingTrial = useRef<ReturnType<typeof prepareCourse> | null>(null);
+  const courseHistory = useRef<Record<string, string>>({});
   const introUnlocked = levels.findLastIndex((trial) => Boolean(ratings[trial.id])) + 1;
   const lastUnlocked = introUnlocked === levels.length ? levels.length + endlessCleared : introUnlocked;
   const cleared = levels.filter((trial) => Boolean(ratings[trial.id])).length + endlessCleared;
@@ -95,6 +134,9 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
   const pageStart = trialPage * levels.length;
   const lastPage = Math.floor(lastUnlocked / levels.length);
   const [view, setView] = useState(() => createDriveState(level.start));
+  const [clearance, setClearance] = useState(clearBumpers);
+  const [courseMessage, setCourseMessage] = useState("");
+  const [resultStats, setResultStats] = useState<{ corrections: number; best: number; precision: number }>();
   const gameRoot = useRef<HTMLElement>(null);
   const entryTitle = useRef<HTMLHeadingElement>(null);
   const playfield = useRef<HTMLDivElement>(null);
@@ -102,19 +144,22 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const helpDialog = useRef<HTMLDialogElement>(null);
   const drive = useRef<DriveState>(view);
-  const cameraRef = useRef<CameraMode>("Overview");
-  const previousView = useRef<Exclude<CameraMode, "Rear">>("Overview");
+  const cameraRef = useRef<CameraMode>("Chase");
+  const previousView = useRef<Exclude<CameraMode, "Rear">>("Chase");
   const gearRef = useRef<Gear>("D");
   const overlayRef = useRef<Overlay>("levels");
   const running = useRef(false);
   const audio = useRef<ParkingAudio | null>(null);
   const control = useRef({ keys: new Set<string>(), buttons: new Set<Action>(), wheel: null as number | null });
   const hadInput = useRef(false);
+  const creepArmed = useRef(false);
 
   function clearInputs() {
     control.current.keys.clear();
     control.current.buttons.clear();
     control.current.wheel = null;
+    if (playfield.current) playfield.current.dataset.pedal = "";
+    creepArmed.current = false;
   }
 
   function showOverlay(next: Overlay) {
@@ -129,8 +174,10 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
     if (gearRef.current !== next) {
       audio.current?.unlock();
       audio.current?.cue("shift");
+      if (useHaptics.current) navigator.vibrate(13);
     }
     gearRef.current = next;
+    if (next === "R") creepArmed.current = true;
     setGear(next);
   }
 
@@ -207,8 +254,25 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
   function changeLevel(index: number) {
     if (index < 0 || index > lastUnlocked) return;
     const next = upcomingTrial.current;
-    const newLevel = index === levelIndex ? level : levels[index]
-      ?? (next?.index === index ? next.level : createEndlessTrial(levels, index + 1).level);
+    let newLevel = index === levelIndex ? level : levels[index];
+    if (!newLevel) {
+      try {
+        const pending = next?.index === index ? next : prepareCourse(levels, index, courseHistory.current);
+        newLevel = pending.level;
+        courseHistory.current = { ...courseHistory.current, [index]: pending.signature };
+        upcomingTrial.current = null;
+        try { localStorage.setItem(routeHistoryKey, JSON.stringify(courseHistory.current)); } catch { /* Storage may be unavailable. */ }
+      } catch {
+        setCourseMessage("A new course could not be prepared. Choose another unlocked trial.");
+        return;
+      }
+    }
+    setCourseMessage("");
+    practiceRun.current = false;
+    practiceCheckpoint.current = null;
+    setPractice(false);
+    setResultStats(undefined);
+    setClearance(clearBumpers);
     applyGarage();
     setCityUnlock(0);
     setStarted(true);
@@ -221,11 +285,6 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
     if (index !== levelIndex) {
       running.current = false;
       setStatus("loading");
-      if (levelIndex < levels.length && index >= levels.length && cameraRef.current === "Overview"
-        && window.matchMedia("(max-width: 700px) and (orientation: portrait)").matches) {
-        cameraRef.current = "Chase";
-        setCamera("Chase");
-      }
       setTrial({ index, level: newLevel });
     }
     showOverlay(null);
@@ -235,6 +294,11 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
     ratingsRef.current = readRatings();
     setRatings(ratingsRef.current);
     endlessProgress.current = readEndlessProgress();
+    courseHistory.current = loadCourseHistory();
+    if (typeof navigator.vibrate === "function") {
+      try { useHaptics.current = localStorage.getItem(hapticsKey) !== "off"; } catch { useHaptics.current = true; }
+      setHapticsEnabled(useHaptics.current);
+    }
     setEndlessCleared(endlessProgress.current);
     const player = new ParkingAudio(setSoundReady);
     audio.current = player;
@@ -261,11 +325,23 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
     let scene: Awaited<ReturnType<typeof import("@/lib/utils/parking-scene").createParkingScene>> | undefined;
     let previous = 0;
     let frameDebt = 0;
+    let previousPose = { ...drive.current };
+    let simulatedCar = drive.current;
     let nextStatus = 0;
+    let nextTelemetry = 0;
     let lastRender = 0;
     let renderUntil = 0;
     let previousCamera: CameraMode | undefined;
     let previousImpact = false;
+    let nextBeep = 0;
+    let lastSensorDirection = "";
+    let lastTravelDirection = 0;
+    let corrections = 0;
+    let nextCheckpoint = 0;
+    let samples: GhostSample[] = [[simulatedCar.x, simulatedCar.z, simulatedCar.yaw]];
+    const recordCourse = courseHistory.current[levelIndex] ?? level.id;
+    let bestRun = readParkingRecord(recordCourse, vehicle.id);
+    setGhostAvailable((bestRun?.samples.length ?? 0) > 1);
 
     const animate = (now: number) => {
       const dt = previous ? Math.min((now - previous) / 1000, 0.15) : 1 / 60;
@@ -278,15 +354,38 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
 
       const input = readDriveInput(control.current, gearRef.current);
       const { throttle: accelerating, brake: braking, steering } = input;
-      if (accelerating) hadInput.current = true;
+      const pedal = overlayRef.current ? "" : braking ? "brake" : accelerating ? "accelerate" : "";
+      const surface = playfield.current;
+      if (surface && surface.dataset.pedal !== pedal) surface.dataset.pedal = pedal;
+      if (accelerating || braking) creepArmed.current = true;
+      if (creepArmed.current) hadInput.current = true;
+      const driveInput = { ...input, creep: creepArmed.current };
 
       const state = drive.current;
+      if (state !== simulatedCar) {
+        simulatedCar = state;
+        previousPose = { ...state };
+        frameDebt = 0;
+        corrections = 0;
+        lastTravelDirection = 0;
+        nextBeep = 0;
+        nextCheckpoint = 0;
+        samples = [[state.x, state.z, state.yaw]];
+      }
       const previousStop = state.stopIndex;
+      const gateWasPassed = state.gatePassed;
       if (hadInput.current && !overlayRef.current && !state.result) {
         audio.current?.brake(braking, state.speed);
         frameDebt += dt;
         while (frameDebt >= driveStep) {
-          advanceDrive(state, input, level, driveStep, 0, vehicle.id);
+          previousPose.x = state.x;
+          previousPose.z = state.z;
+          previousPose.yaw = state.yaw;
+          previousPose.steering = state.steering;
+          advanceDrive(state, driveInput, level, driveStep, 0, vehicle.id);
+          if (!practiceRun.current && samples.length < maxGhostSamples && state.elapsed >= samples.length * ghostInterval) {
+            samples.push([state.x, state.z, state.yaw]);
+          }
           frameDebt -= driveStep;
         }
       } else {
@@ -297,7 +396,7 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
       const mode = cameraRef.current;
       const hasImpact = Boolean(state.impactAt);
       const steeringActive = !state.result && (Math.abs(state.steering) > 0.005 || control.current.wheel !== null);
-      if (mode !== previousCamera || Math.abs(state.speed) > 0.001 || steeringActive) {
+      if (mode !== previousCamera || Math.abs(state.speed) > 0.001 || steeringActive || state.stopIndex !== previousStop) {
         renderUntil = now + 520;
         previousCamera = mode;
       }
@@ -306,27 +405,70 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
         previousImpact = hasImpact;
       }
       if (now < renderUntil || now - lastRender > 80) {
-        scene?.render(state, mode, lastRender ? Math.min((now - lastRender) / 1000, 0.15) : dt);
+        const blend = frameDebt / driveStep;
+        const canInterpolate = !state.result && !overlayRef.current && hadInput.current && frameDebt > 0;
+        const renderState = canInterpolate ? {
+          ...state,
+          x: previousPose.x + (state.x - previousPose.x) * blend,
+          z: previousPose.z + (state.z - previousPose.z) * blend,
+          yaw: previousPose.yaw + (state.yaw - previousPose.yaw) * blend,
+          steering: previousPose.steering + (state.steering - previousPose.steering) * blend,
+        } : state;
+        scene?.showGhost(useGhost.current && bestRun && !practiceRun.current && !state.result && mode !== "Rear" && mode !== "Cabin"
+          ? ghostAt(bestRun.samples, state.elapsed) : undefined);
+        scene?.render(renderState, mode, lastRender ? Math.min((now - lastRender) / 1000, 0.15) : dt);
         lastRender = now;
       }
+      if (Math.abs(state.speed) > 0.2) {
+        const direction = Math.sign(state.speed);
+        if (lastTravelDirection && lastTravelDirection !== direction) corrections++;
+        lastTravelDirection = direction;
+      }
       const advancedStop = state.stopIndex !== previousStop;
+      const clearedGate = state.gatePassed && !gateWasPassed;
       if (advancedStop) audio.current?.cue("shift");
-      if (now >= nextStatus || advancedStop || (state.result && !overlayRef.current)) {
+      if (now >= nextStatus || advancedStop || clearedGate || (state.result && !overlayRef.current)) {
         setView({ ...state });
-        audio.current?.sync(state.speed, accelerating, !overlayRef.current && !state.result && !document.hidden);
         nextStatus = now + (steeringActive ? 16 : 90);
+      }
+      if (now >= nextTelemetry || advancedStop || clearedGate) {
+        const measured = scene?.measureClearance(state) ?? clearBumpers;
+        setClearance((last) => sensorText(last.front) === sensorText(measured.front) && sensorText(last.rear) === sensorText(measured.rear)
+          && sensorState(last.front) === sensorState(measured.front) && sensorState(last.rear) === sensorState(measured.rear) ? last : measured);
+        if (!overlayRef.current && !state.result && state.elapsed >= nextCheckpoint
+          && Math.min(measured.front, measured.rear) > 0.85) {
+          practiceCheckpoint.current = { ...state, speed: 0, parkedFor: 0 };
+          nextCheckpoint = state.elapsed + 0.9;
+        }
+        const direction = input.gear === "R" || mode === "Rear" ? "rear" : "front";
+        const distance = measured[direction];
+        if (lastSensorDirection !== direction || !Number.isFinite(distance)) nextBeep = 0;
+        lastSensorDirection = direction;
+        if (!overlayRef.current && !state.result && !document.hidden && (hadInput.current || mode === "Rear")
+          && (input.gear === "R" || input.gear === "D" || mode === "Rear") && Number.isFinite(distance) && now >= nextBeep) {
+          audio.current?.cue("sensor");
+          nextBeep = now + 110 + (distance / sensorRange) ** 1.55 * 760;
+        }
+        audio.current?.sync(state.speed, accelerating, !overlayRef.current && !state.result && !document.hidden);
+        nextTelemetry = now + 90;
       }
 
       if (state.result && !overlayRef.current) {
         showOverlay(state.result);
         audio.current?.cue(state.result === "parked" ? "success" : "crash");
-        if (state.result === "parked" && levelIndex < levels.length) {
+        if (state.result === "failed" && useHaptics.current) navigator.vibrate([35, 25, 45]);
+        if (state.result === "parked" && !practiceRun.current) {
+          bestRun = saveParkingRecord(recordCourse, vehicle.id, state.elapsed, samples);
+          setGhostAvailable(bestRun.samples.length > 1);
+          setResultStats({ corrections, best: bestRun.time, precision: parkingPrecision(state, level.bay) });
+        }
+        if (state.result === "parked" && !practiceRun.current && levelIndex < levels.length) {
           if (level.id === finalTrial && !ratingsRef.current[finalTrial]) setCityUnlock(1);
           const best = { ...ratingsRef.current, [level.id]: 3 };
           ratingsRef.current = best;
           setRatings(best);
           try { localStorage.setItem(progressKey, JSON.stringify(best)); } catch { /* Storage may be unavailable. */ }
-        } else if (state.result === "parked") {
+        } else if (state.result === "parked" && !practiceRun.current) {
           const advanced = levelIndex - levels.length + 1;
           if (advanced > endlessProgress.current) {
             const before = cityProgress(levels.length, levels.length, true, endlessProgress.current).unlocked;
@@ -479,12 +621,14 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
 
   useEffect(() => {
     const next = levelIndex + 1;
-    if (overlay !== "parked" || next < levels.length || upcomingTrial.current?.index === next) return;
+    if (overlay !== "parked" || practice || next < levels.length || upcomingTrial.current?.index === next) return;
     const prepare = window.setTimeout(() => {
-      upcomingTrial.current = { index: next, level: createEndlessTrial(levels, next + 1).level };
+      try {
+        upcomingTrial.current = prepareCourse(levels, next, courseHistory.current);
+      } catch { /* A rejected candidate is retried when the next trial is selected. */ }
     }, 120);
     return () => window.clearTimeout(prepare);
-  }, [levelIndex, levels, overlay]);
+  }, [levelIndex, levels, overlay, practice]);
 
   const ready = status === "ready";
   const driveEnabled = ready && !overlay;
@@ -494,8 +638,38 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
   const soundLabel = !soundEnabled ? "Unmute sound" : soundReady ? "Mute sound" : "Enable sound";
   const stopCount = (level.stops?.length ?? 0) + 1;
   const bay = activeBay(level, view.stopIndex);
-  const objective = view.stopIndex < stopCount - 1 ? "Stop inside this bay to reveal the next parking stop." : level.objective;
+  const speed = Math.abs(view.speed);
+  const distance = Math.hypot(bay.x - view.x, bay.z - view.z);
+  const gate = view.gatePassed ? undefined : bay.approach;
+  const targetDistance = gate ? Math.hypot(gate.x - view.x, gate.z - view.z) : distance;
+  const goals = bay.requireFacing ? "Center car, nose to marker" : "Align inside the bay";
+  const parkingStatus = view.result === "parked" ? "Parked"
+    : gate ? (gate.direction === "R" ? "Reverse through gate" : "Drive through gate")
+    : view.aligned ? (speed >= 0.13 ? "Brake to park" : "Hold position") : goals;
+  const objective = gate ? `${parkingStatus}, then park in bay ${bay.id}.`
+    : view.stopIndex < stopCount - 1 ? "Stop inside this bay to reveal the next parking stop." : level.objective;
   const restart = () => changeLevel(levelIndex);
+
+  function rewindPractice() {
+    const checkpoint = practiceCheckpoint.current ?? createDriveState(level.start);
+    practiceRun.current = true;
+    setPractice(true);
+    drive.current = { ...checkpoint };
+    hadInput.current = false;
+    gearRef.current = "D";
+    setGear("D");
+    setView({ ...checkpoint });
+    audio.current?.reset();
+    showOverlay(null);
+  }
+
+  function toggleHaptics() {
+    const enabled = !useHaptics.current;
+    useHaptics.current = enabled;
+    setHapticsEnabled(enabled);
+    if (enabled) navigator.vibrate(13);
+    try { localStorage.setItem(hapticsKey, enabled ? "on" : "off"); } catch { /* Storage may be unavailable. */ }
+  }
   function openHelp() {
     const element = helpDialog.current;
     if (!element || element.open) return;
@@ -553,6 +727,7 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
           })}
         />
       )}
+      {entryOpen && courseMessage && <p className="course-message" role="status">{courseMessage}</p>}
       {entryOpen && (
         <button type="button" className="hud-button entry-more" aria-label="More options" aria-haspopup="dialog"
           aria-controls="game-help" title="Keyboard shortcuts and credits" onClick={openHelp}><Icon name="more" /></button>
@@ -561,7 +736,7 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
         <CityGame unlocked={Math.max(1, city.unlocked)} garage={garage} startVehicle={cityVehicle} audio={audio}
           soundEnabled={soundEnabled} soundLabel={soundLabel} onSound={toggleSound} onExit={exitCity} />
       </Suspense>}
-      {started && <div className="viewport" ref={playfield} tabIndex={-1} hidden={entryOpen || cityOpen} role="group"
+      {started && <div className="viewport parking-viewport" ref={playfield} tabIndex={-1} hidden={entryOpen || cityOpen} role="group"
         data-camera={reviewingImpact ? "Impact" : camera} data-impact={view.impact ?? undefined}
         aria-label={reviewingImpact && view.impact ? `Impact camera. ${impactNames[view.impact]} collision.`
           : `${camera === "Rear" ? "Rear camera" : "3D parking lot"}. Target bay ${bay.id}. ${objective}`}>
@@ -583,8 +758,20 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
           </div>
         )}
         <div className="hud-top">
-          {reviewingImpact && (
+          {reviewingImpact ? (
             <div className="impact-camera-label"><Icon name="camera" size={17} /> Impact Cam</div>
+          ) : ready && (
+            <div className="parking-readout" data-aligned={view.aligned} data-gate={Boolean(gate)}>
+              <div className="parking-bay-icon"><Icon name="parking" size={23} /></div>
+              <div className="parking-target">
+                <strong>{`${practice ? "Practice / " : ""}${gate ? `Gate ${view.stopIndex + 1}` : `Bay ${bay.id}`}`}</strong>
+                <span role="status">{parkingStatus}</span>
+              </div>
+              <div className="parking-distance">
+                <strong>{targetDistance.toFixed(1)} <small>m</small></strong>
+                <span>{stopCount > 1 ? `Stop ${view.stopIndex + 1}/${stopCount}` : "To bay center"}</span>
+              </div>
+            </div>
           )}
           <div className="view-actions">
             <button type="button" className="hud-button sound-toggle" data-pending={soundEnabled && !soundReady} onClick={toggleSound} aria-label={soundLabel} title={soundLabel}>
@@ -604,17 +791,23 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
               aria-controls="game-help" title="Keyboard shortcuts and credits" onClick={openHelp}><Icon name="more" /></button>
           </div>
         </div>
+        {ready && !reviewingImpact && <div className="parking-sensors" role="group" aria-label="Bumper clearance">
+          <span data-proximity={sensorState(clearance.front)}>Front <strong>{sensorText(clearance.front)}</strong></span>
+          <span data-proximity={sensorState(clearance.rear)}>Rear <strong>{sensorText(clearance.rear)}</strong></span>
+        </div>}
         <div className="cockpit" hidden={reviewingImpact}>
           <div className="telemetry">
-            <div className="speed"><strong>{Math.round(Math.abs(view.speed) * 3.6)}</strong><span>km/h</span></div>
-            {stopCount > 1 && <span className="run-indicator">{`Stop ${view.stopIndex + 1} of ${stopCount}`}</span>}
+            <div className="speed"><strong>{Math.round(speed * 3.6)}</strong><span>km/h</span></div>
           </div>
-          <DriveControls key={controlLayout} active={driveEnabled} gear={gear} steering={view.steering} onGear={chooseGear}
+          <DriveControls key={controlLayout} layout="console" active={driveEnabled} gear={gear} steering={view.steering} onGear={chooseGear}
             onSteer={(value) => { control.current.wheel = value; }}
             onAction={(action, active) => {
               if (active) {
                 control.current.buttons.add(action);
-                if (action === "pedal") audio.current?.begin();
+                if (action === "pedal" || action === "brake") {
+                  audio.current?.unlock(true);
+                  audio.current?.begin();
+                }
               }
               else control.current.buttons.delete(action);
             }} />
@@ -627,6 +820,7 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
             </div>
             <div className="dialog-actions">
               <button className="primary" type="button" onClick={restart}><Icon name="reset" size={18} /> Retry</button>
+              <button className="utility-button" type="button" onClick={rewindPractice}>Practice rewind</button>
               <button className="utility-button" type="button" onClick={() => showOverlay("levels")}><Icon name="levels" size={18} /> Levels</button>
             </div>
           </section>
@@ -642,19 +836,32 @@ export function ParkingGame({ levels }: { levels: Level[] }) {
             <div className="dialog-actions">
               <button type="button" className="primary" autoFocus onClick={() => showOverlay(null)}><Icon name="play" /> Resume</button>
               <button type="button" className="utility-button" onClick={restart}><Icon name="reset" /> Restart</button>
+              {ghostAvailable && !practice && <button type="button" className="utility-button" aria-pressed={ghostEnabled} onClick={() => {
+                useGhost.current = !useGhost.current;
+                setGhostEnabled(useGhost.current);
+              }}>Best-run ghost</button>}
+              {hapticsEnabled !== undefined && <button type="button" className="utility-button" aria-pressed={hapticsEnabled} onClick={toggleHaptics}>Haptics</button>}
               <button type="button" className="utility-button" onClick={() => showOverlay("levels")}><Icon name="levels" /> Levels</button>
             </div>
           </>
         )}
         {overlay === "parked" && (
           <>
-            <h2 id="dialog-title">{cityUnlock === 1 ? "Endless trials unlocked" : cityUnlock ? cityDistricts[cityUnlock - 1] + " unlocked" : "Parked cleanly"}</h2>
+            <h2 id="dialog-title">{practice ? "Practice complete" : cityUnlock === 1 ? "Endless trials unlocked" : cityUnlock ? cityDistricts[cityUnlock - 1] + " unlocked" : "Parked cleanly"}</h2>
             <div className="result-summary"><p className="result-stars" aria-label="3 of 3 stars">★★★</p><span>{formatTime(view.elapsed)}</span></div>
+            {practice && <p>Retry from the start to record a time and unlock the next trial.</p>}
+            {resultStats && <dl className="parking-result-stats">
+              <div><dt>Precision</dt><dd>{resultStats.precision}/100</dd></div>
+              <div><dt>Best for this car</dt><dd>{resultStats.best.toFixed(2)} s</dd></div>
+              <div><dt>Bay center offset</dt><dd>{Math.round(distance * 100)} cm</dd></div>
+              <div><dt>Direction changes</dt><dd>{resultStats.corrections}</dd></div>
+            </dl>}
+            {courseMessage && <p role="status">{courseMessage}</p>}
             {cityUnlock > 0 && <p>{cityUnlock === 1 ? "Clear 10 endless trials to unlock Harbour fast travel." : "A new fast-travel destination is available."}</p>}
             {levelIndex === levels.length - 1 && <p>Endless trials unlocked.</p>}
             <div className="dialog-actions">
               {cityUnlock > 0 && <button type="button" className="primary" onClick={enterCity}>Enter Open City <Icon name="right" /></button>}
-              <button type="button" className={cityUnlock ? "utility-button" : "primary"} onClick={() => changeLevel(levelIndex + 1)}>Next trial <Icon name="right" /></button>
+              {!practice && <button type="button" className={cityUnlock ? "utility-button" : "primary"} onClick={() => changeLevel(levelIndex + 1)}>Next trial <Icon name="right" /></button>}
               <button type="button" className="utility-button" onClick={restart}><Icon name="reset" /> Retry</button>
               <button type="button" className="utility-button" onClick={() => showOverlay("levels")}><Icon name="levels" /> Levels</button>
             </div>

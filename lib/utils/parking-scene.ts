@@ -2,11 +2,13 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { KTX2Loader } from "three/addons/loaders/KTX2Loader.js";
 import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
-import { BAY_LINE_WIDTH, CAR_LENGTH, CAR_WIDTH, LOT_LENGTH, LOT_WIDTH, STALL_SPACING, obstacleSize, parkingRow } from "./driving";
+import { BAY_LINE_WIDTH, CAR_LENGTH, CAR_WIDTH, LOT_LENGTH, LOT_WIDTH, STALL_SPACING, obstacleSize, parkingRow, playerOutline } from "./driving";
 import type { DriveState } from "./driving";
 import type { CameraMode, Level, Obstacle, ParkingBay } from "@/types/game";
 import type { VehicleSelection } from "@/types/vehicle";
 import { createCabinCameras, rearDisplayLayer } from "./cabin-cameras";
+import { createParkingSensors } from "./parking-assist";
+import { createReverseGuides } from "./reverse-guides";
 import { vehicles } from "./garage";
 import { findRoadLettering } from "./road-lettering";
 import { buildPlayerVehicle, loadCarAsset, loadPlayerVehicle } from "./player-vehicle";
@@ -327,7 +329,9 @@ export async function createParkingScene(host: HTMLDivElement, level: Level, sel
   materials.add(bayPad);
   const labelPlane = new THREE.PlaneGeometry(1.65, 0.65);
   geometries.add(labelPlane);
-  function markBay({ x, z, yaw, width, length, id }: ParkingBay) {
+  const gatePaint = new THREE.MeshBasicMaterial({ color: "#6fe9ff", toneMapped: false });
+  materials.add(gatePaint);
+  function markBay({ x, z, yaw, width, length, id, approach, requireFacing }: ParkingBay) {
     const group = new THREE.Group();
     group.position.set(x, 0, z);
     group.rotation.y = yaw;
@@ -338,6 +342,15 @@ export async function createParkingScene(host: HTMLDivElement, level: Level, sel
       block(0, 0.033, -length / 2, width + paintWidth, 0.014, paintWidth, stripe, group),
       block(0, 0.033, length / 2, width + paintWidth, 0.014, paintWidth, stripe, group),
     ];
+    if (requireFacing) {
+      const nose = -length / 2 + 0.18;
+      for (const side of [-1, 1]) {
+        const wing = block(side * 0.14, 0.044, nose + 0.14, 0.38, 0.014, 0.075, stripe, group);
+        wing.rotation.y = -side * Math.PI / 4;
+        lines.push(wing);
+        lines.push(block(side * (width / 2 - 0.14), 0.044, 0, 0.25, 0.014, 0.045, stripe, group));
+      }
+    }
     const pad = block(0, 0.027, 0, width, 0.009, length, bayPad, group);
     const texture = canvasTexture(256, 96, (ctx) => {
       ctx.fillStyle = "#f9dea3";
@@ -355,10 +368,29 @@ export async function createParkingScene(host: HTMLDivElement, level: Level, sel
     const labelEnd = Math.cos(yaw) < -0.5 ? -1 : 1;
     label.position.set(0, 0.041, Math.sign(z) * labelEnd * 1.28);
     group.add(label);
-    return { group, lines, pad, label };
+    let gate: THREE.Group | undefined;
+    if (approach) {
+      gate = new THREE.Group();
+      gate.position.set(approach.x, 0, approach.z);
+      gate.rotation.y = approach.yaw;
+      gate.visible = false;
+      scene.add(gate);
+      const halfGap = 0.95 + approach.centerTolerance;
+      for (const side of [-1, 1]) {
+        block(side * halfGap, 0.054, 0, 0.13, 0.018, 0.9, gatePaint, gate);
+        block(side * (halfGap - 0.19), 0.054, 0, 0.38, 0.018, 0.11, gatePaint, gate);
+      }
+      const direction = approach.direction === "R" ? -1 : 1;
+      for (const side of [-1, 1]) {
+        const wing = block(side * 0.13, 0.054, 0, 0.35, 0.018, 0.085, gatePaint, gate);
+        wing.rotation.y = -side * direction * Math.PI / 4;
+      }
+    }
+    return { group, lines, pad, label, gate };
   }
   const parkingMarkers = [...(level.stops ?? []), bay].map(markBay);
   let markedStop = -1;
+  let markedGate: THREE.Group | undefined;
   const arrowTexture = canvasTexture(96, 108, (ctx) => {
     ctx.beginPath();
     ctx.moveTo(36, 10);
@@ -560,6 +592,21 @@ export async function createParkingScene(host: HTMLDivElement, level: Level, sel
   const wheelSuffix = vehicles[selection.id].asset.startsWith("traffic-pack") ? `_${selection.id}` : "";
   const updateWheels = createVehicleWheels(player, wheelSuffix);
   const cabin = createCabinCameras(renderer, scene);
+  const sensors = createParkingSensors(level, selection.id);
+  const traceOutline = playerOutline(selection.id);
+  const traceShape = new THREE.Shape(traceOutline.map(([x, z]) => new THREE.Vector2(x * CAR_WIDTH, z * CAR_LENGTH)));
+  const traceGeometry = new THREE.ShapeGeometry(traceShape);
+  traceGeometry.rotateX(Math.PI / 2);
+  geometries.add(traceGeometry);
+  const traceMaterial = new THREE.MeshBasicMaterial({
+    color: "#a4f7ff", opacity: 0.45, transparent: true, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+  });
+  materials.add(traceMaterial);
+  const ghost = new THREE.Mesh(traceGeometry, traceMaterial);
+  ghost.visible = false;
+  scene.add(ghost);
+  const guides = createReverseGuides(sensors.halfWidth, sensors.rearBumper);
+  scene.add(guides.group);
   const frameFinish = material("#2f3832");
   const rearScreen = new THREE.MeshBasicMaterial({ map: cabin.picture });
   const rearScreenGeometry = new THREE.PlaneGeometry(7, 7 * 280 / 640);
@@ -640,27 +687,31 @@ export async function createParkingScene(host: HTMLDivElement, level: Level, sel
   function render(state: DriveState, mode: CameraMode, dt: number) {
     previousState = state;
     previousMode = mode;
-    if (Math.abs(state.speed) > 0.1 && initialPixelRatio > 1) {
-      slowFrames = dt > 0.043 ? slowFrames + 1 : Math.max(slowFrames - 1, 0);
-      if (slowFrames === 12) renderer.setPixelRatio(1);
+    if (Math.abs(state.speed) > 0.1 && renderer.getPixelRatio() > 1) {
+      slowFrames = dt > 0.032 ? slowFrames + 1 : Math.max(slowFrames - 1, 0);
+      if (slowFrames === 8) renderer.setPixelRatio(1);
     }
     player.position.set(state.x, 0, state.z);
     player.rotation.y = state.yaw;
     updateWheels(state.speed * dt, state.steering);
     const marker = parkingMarkers[state.stopIndex];
-    if (state.stopIndex !== markedStop) {
+    const gate = state.gatePassed ? undefined : marker.gate;
+    if (state.stopIndex !== markedStop || gate !== markedGate) {
+      if (markedGate) markedGate.visible = false;
+      if (gate) gate.visible = true;
       parkingMarkers.forEach(({ lines, pad, label }, index) => {
         const active = index === state.stopIndex;
-        pad.visible = active;
+        pad.visible = active && !gate;
         label.visible = active;
         if (!active) lines.forEach((line) => { line.material = index < state.stopIndex ? aligned : stripe; });
       });
-      marker.group.add(arrow);
+      (gate ?? marker.group).add(arrow);
       markedStop = state.stopIndex;
+      markedGate = gate;
     }
-    marker.lines.forEach((line) => { line.material = state.aligned ? aligned : target; });
+    marker.lines.forEach((line) => { line.material = gate ? stripe : state.aligned ? aligned : target; });
     bayPad.color.set(state.aligned ? "#83da9c" : "#dfbc4d");
-    arrowMat.color.set(state.aligned ? "#a7ef9e" : "#ffd35c");
+    arrowMat.color.set(gate ? "#6fe9ff" : state.aligned ? "#a7ef9e" : "#ffd35c");
     const impact = state.impactAt;
     arrow.visible = !impact;
     impactMarker.visible = Boolean(impact);
@@ -669,7 +720,12 @@ export async function createParkingScene(host: HTMLDivElement, level: Level, sel
         ? cabin.cabinView(state, aspect, vehicles[selection.id].driverHeight ?? playerModel.size.y * 0.86)
         : cabin.rearView(state, aspect);
       if (mode === "Cabin") updateRearDisplays(state, view);
+      if (mode === "Rear") {
+        guides.update(state.x, state.z, state.yaw, state.steering);
+        guides.group.visible = true;
+      }
       renderer.render(scene, view);
+      guides.group.visible = false;
       return;
     }
     let span: number;
@@ -680,9 +736,13 @@ export async function createParkingScene(host: HTMLDivElement, level: Level, sel
       desired.set(aim.x + Math.cos(angle) * 6.3, 10.5, aim.z + Math.sin(angle) * 6.3);
       span = Math.max(6.4, 7.6 / aspect);
     } else if (mode === "Chase") {
-      aim.set(state.x - Math.sin(state.yaw) * 2.4, 0, state.z - Math.cos(state.yaw) * 2.4);
-      desired.set(state.x + Math.sin(state.yaw) * 9.5, 7.9, state.z + Math.cos(state.yaw) * 9.5);
-      span = Math.max(7.7, 10 / aspect);
+      const bay = (gate ?? marker.group).position;
+      const distance = Math.hypot(bay.x - state.x, bay.z - state.z);
+      const lead = Math.min(0.48, 5.6 / Math.max(distance, 1));
+      aim.set(state.x + (bay.x - state.x) * lead, 0, state.z + (bay.z - state.z) * lead);
+      desired.set(aim.x + Math.sin(state.yaw) * 7.2, 13.4, aim.z + Math.cos(state.yaw) * 7.2);
+      const framing = Math.min(distance, 15) * 0.6;
+      span = Math.max(8.8 + framing, (7.8 + framing) / aspect);
     } else {
       aim.set(0, 0, 0);
       if (mode === "Overhead") desired.set(0, 31, 0.18);
@@ -712,9 +772,17 @@ export async function createParkingScene(host: HTMLDivElement, level: Level, sel
 
   return {
     render,
+    measureClearance: sensors.measure,
+    showGhost(pose: { x: number; z: number; yaw: number } | undefined) {
+      ghost.visible = Boolean(pose);
+      if (!pose) return;
+      ghost.position.set(pose.x, 0.045, pose.z);
+      ghost.rotation.y = pose.yaw;
+    },
     dispose() {
       observer.disconnect();
       cabin.dispose();
+      guides.dispose();
       playerModel.dispose();
       playerReflections.dispose();
       curbMarkings.forEach((marking) => marking.dispose());

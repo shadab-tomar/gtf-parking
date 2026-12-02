@@ -4,6 +4,7 @@ const sounds = {
   engine: ["engine.wav", 0.2],
   ambience: ["ambience.mp3", 1.1],
   brake: ["brake.mp3", 0.54],
+  sensor: ["parking-beep.wav", 0.24],
   crash: ["crash.mp3", 0.92],
   shift: ["shift.mp3", 0.42],
   honk: ["city-horn.wav", 0.28],
@@ -67,7 +68,7 @@ class NativePlayback {
   play(cue: Cue) {
     const channel = this.channel(cue);
     if (!channel.primed) {
-      channel.pending = true;
+      channel.pending = cue !== "sensor";
       return;
     }
     channel.pending = false;
